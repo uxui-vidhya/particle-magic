@@ -1,0 +1,11 @@
+{
+  "name": "ar-hand-gesture-particles",
+  "version": "1.0.0",
+  "description": "AR hand-gesture-controlled 3D particle sphere — Three.js + MediaPipe Hands, in a single HTML file.",
+  "scripts": {
+    "start": "npx --yes serve -l 8000",
+    "dev": "npx --yes serve -l 8000"
+  },
+  "keywords": ["threejs", "mediapipe", "hand-tracking", "particles", "webgl", "ar"],
+  "license": "MIT"
+}
