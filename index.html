@@ -1,0 +1,801 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>AR Hand Gesture Particle Controller</title>
+<style>
+  /* ---- Base / layout ---- */
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    width: 100%; height: 100%;
+    background: #0a0e27;
+    overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #e6e8f0;
+    -webkit-user-select: none; user-select: none;
+  }
+  /* Three.js canvas fills the screen */
+  #three-canvas { position: fixed; inset: 0; z-index: 1; display: block; }
+
+  /* Hidden webcam feed + a small preview in the corner */
+  #video {
+    position: fixed; bottom: 16px; right: 16px;
+    width: 180px; height: 135px;
+    object-fit: cover;
+    border-radius: 12px;
+    border: 1px solid rgba(99,102,241,0.4);
+    transform: scaleX(-1); /* mirror so it acts like a selfie cam */
+    z-index: 5; opacity: 0.85;
+    box-shadow: 0 4px 24px rgba(0,0,0,0.5);
+  }
+  /* Landmark overlay drawn on top of the video preview */
+  #overlay-canvas {
+    position: fixed; bottom: 16px; right: 16px;
+    width: 180px; height: 135px;
+    border-radius: 12px;
+    transform: scaleX(-1);
+    z-index: 6; pointer-events: none;
+  }
+
+  /* ---- HUD ---- */
+  .hud { position: fixed; z-index: 10; pointer-events: none; }
+
+  /* Tracking status, top-left */
+  #status {
+    top: 16px; left: 16px;
+    display: flex; align-items: center; gap: 10px;
+    padding: 10px 16px;
+    background: rgba(10,14,39,0.7);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(99,102,241,0.3);
+    border-radius: 999px;
+    font-size: 14px; font-weight: 500;
+  }
+  #status .dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: #f43f5e; /* red = no hand */
+    box-shadow: 0 0 8px currentColor;
+    transition: background 0.3s, box-shadow 0.3s;
+  }
+  #status.tracking .dot { background: #22c55e; } /* green = hand found */
+  #status.loading .dot { background: #eab308; } /* yellow = loading */
+
+  /* Big gesture name, bottom-center */
+  #gesture {
+    bottom: 28px; left: 50%; transform: translateX(-50%);
+    text-align: center;
+  }
+  #gesture .name {
+    font-size: clamp(28px, 6vw, 54px);
+    font-weight: 700;
+    letter-spacing: 1px;
+    color: #6366f1;
+    text-shadow: 0 0 24px rgba(99,102,241,0.8);
+    transition: color 0.25s, text-shadow 0.25s;
+    min-height: 1.2em;
+  }
+  #gesture .hint {
+    font-size: 13px; opacity: 0.6; margin-top: 4px; font-weight: 400;
+  }
+
+  /* Help panel, top-right */
+  #help {
+    top: 16px; right: 16px;
+    max-width: 240px;
+    padding: 12px 16px;
+    background: rgba(10,14,39,0.7);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(99,102,241,0.2);
+    border-radius: 12px;
+    font-size: 12px; line-height: 1.7; opacity: 0.85;
+  }
+  #help b { color: #818cf8; }
+  #help .row { display: flex; justify-content: space-between; gap: 12px; }
+
+  /* Error / permission overlay */
+  #error {
+    position: fixed; inset: 0; z-index: 100;
+    display: none; align-items: center; justify-content: center;
+    background: rgba(10,14,39,0.92); backdrop-filter: blur(6px);
+    text-align: center; padding: 24px;
+  }
+  #error .box { max-width: 440px; }
+  #error h2 { color: #f43f5e; margin-bottom: 12px; font-size: 22px; }
+  #error p { opacity: 0.85; line-height: 1.6; margin-bottom: 18px; }
+  #error code { color: #818cf8; }
+  #error button {
+    pointer-events: auto;
+    padding: 12px 28px; border: none; border-radius: 999px;
+    background: #6366f1; color: white; font-size: 15px; font-weight: 600;
+    cursor: pointer; transition: background 0.2s;
+  }
+  #error button:hover { background: #818cf8; }
+
+  /* Loading splash */
+  #splash {
+    position: fixed; inset: 0; z-index: 50;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: #0a0e27; gap: 18px;
+  }
+  #splash .spinner {
+    width: 48px; height: 48px; border-radius: 50%;
+    border: 4px solid rgba(99,102,241,0.2);
+    border-top-color: #6366f1;
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #splash p { opacity: 0.7; font-size: 14px; }
+
+  /* Smaller HUD on phones */
+  @media (max-width: 600px) {
+    #video, #overlay-canvas { width: 120px; height: 90px; }
+    #help { font-size: 11px; max-width: 180px; }
+    #status { font-size: 12px; padding: 8px 12px; }
+  }
+</style>
+</head>
+<body>
+  <!-- 3D scene -->
+  <canvas id="three-canvas"></canvas>
+
+  <!-- Webcam + landmark overlay (corner preview) -->
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="overlay-canvas" width="180" height="135"></canvas>
+
+  <!-- HUD -->
+  <div id="status" class="hud loading">
+    <span class="dot"></span>
+    <span class="label">Initializing…</span>
+  </div>
+
+  <div id="gesture" class="hud">
+    <div class="name">—</div>
+    <div class="hint">Show your hand to the camera</div>
+  </div>
+
+  <div id="help" class="hud">
+    <div class="row"><span>Move hand</span><b>Rotate</b></div>
+    <div class="row"><span>Spread fingers</span><b>Scale</b></div>
+    <div class="row"><span>🙌 Two hands apart</span><b>Stretch</b></div>
+    <div class="row"><span>✊✊ Two fists</span><b>Blast &amp; reborn</b></div>
+    <div class="row"><span>👍 Thumbs up</span><b>Burst</b></div>
+    <div class="row"><span>✌️ Peace</span><b>Cyan</b></div>
+  </div>
+
+  <!-- Loading splash -->
+  <div id="splash">
+    <div class="spinner"></div>
+    <p>Loading 3D engine &amp; hand tracking…</p>
+  </div>
+
+  <!-- Camera/permission error -->
+  <div id="error">
+    <div class="box">
+      <h2>Camera unavailable</h2>
+      <p id="error-msg">We couldn't access your webcam. Please allow camera permissions and reload.</p>
+      <button id="retry-btn">Retry</button>
+    </div>
+  </div>
+
+  <!-- ===================== CDN dependencies ===================== -->
+  <!-- Three.js (3D rendering) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <!-- MediaPipe Hands (real-time hand tracking) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/hands.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3/camera_utils.js" crossorigin="anonymous"></script>
+
+<script>
+/* =====================================================================
+   AR Hand Gesture Particle Controller
+   - MediaPipe Hands -> 21 hand landmarks per frame
+   - Three.js       -> particle sphere (point cloud) we rotate/scale/recolor
+   ===================================================================== */
+
+/* ---------- DOM references ---------- */
+const videoEl     = document.getElementById('video');
+const overlay     = document.getElementById('overlay-canvas');
+const overlayCtx  = overlay.getContext('2d');
+const statusEl    = document.getElementById('status');
+const statusLabel = statusEl.querySelector('.label');
+const gestureName = document.querySelector('#gesture .name');
+const splashEl    = document.getElementById('splash');
+const errorEl     = document.getElementById('error');
+const errorMsg    = document.getElementById('error-msg');
+const retryBtn    = document.getElementById('retry-btn');
+
+/* ---------- Tunables ---------- */
+/* Layered particle budget (~2 lakh total) for depth like a real nebula:
+   - SHELL   : fine dense surface dots (the smooth body)
+   - SPARKLE : sparse, bigger, brighter dots that "pop" for depth
+   - RING    : a tilted Saturn-style disc orbiting the sphere               */
+const SHELL_COUNT    = 140000;
+const SPARKLE_COUNT  = 12000;
+const RING_COUNT     = 48000;
+const PARTICLE_COUNT = SHELL_COUNT + SPARKLE_COUNT + RING_COUNT;
+const SPHERE_RADIUS  = 1.6;
+const BASE_COLOR     = 0x6366f1;  // indigo/purple
+const LERP           = 0.12;      // smoothing factor for all transitions
+
+/* Per-gesture accent colors (the sphere glows toward these) */
+const GESTURE_COLORS = {
+  'Open Hand':  0x6366f1, // indigo (default)
+  'Peace':      0x22d3ee, // cyan
+  'Victory':    0x22d3ee, // cyan (same hand-shape family)
+  'Fist':       0xf43f5e, // red
+  'Thumbs Up':  0xfbbf24, // amber
+  'Pointing':   0xa855f7, // purple
+  'None':       0x6366f1
+};
+
+/* =====================================================================
+   1) THREE.JS  — scene, particle sphere, glow, render loop
+   ===================================================================== */
+let renderer, scene, camera;
+let particleGroup;        // parent that we rotate / scale as one unit
+let ringPoints;          // the Saturn ring (spins on its own too)
+const layers = [];       // { geo, base, mat } for each point cloud
+
+/* Animated state we smoothly approach every frame */
+const state = {
+  targetRotX: 0, rotX: 0,
+  targetRotY: 0, rotY: 0,
+  targetScale: 1, scale: 1,
+  targetColor: new THREE.Color(BASE_COLOR),
+  color: new THREE.Color(BASE_COLOR),
+  explode: 0,        // 0..1 burst amount
+  targetExplode: 0
+};
+
+/* ---- BLAST (two fists -> explode red & glowing, then reborn smoothly) ---- */
+const RED_HOT   = new THREE.Color(0xff2a2a); // blast colour
+const effColor  = new THREE.Color();         // scratch colour used each frame
+const BLAST_DUR  = 2.6;   // total seconds (blast outward + reborn)
+const BLAST_RISE = 0.14;  // seconds of explosive expansion before it eases back
+const BLAST_MAX  = 2.2;   // how far particles fly out at peak
+let blastT = -1;          // -1 = idle, otherwise elapsed seconds into the blast
+let lastFrameT = performance.now();
+
+const easeOutCubic = (k) => 1 - Math.pow(1 - k, 3);
+
+/* Start a blast (ignored if one is already in its early/expanding phase) */
+function triggerBlast() {
+  if (blastT >= 0 && blastT < 0.9) return;
+  blastT = 0;
+  setGesture('💥 BLAST!', 'Fist');
+}
+
+function initThree() {
+  const canvas = document.getElementById('three-canvas');
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // cap DPR for perf
+
+  scene = new THREE.Scene();
+  scene.fog = new THREE.FogExp2(0x0a0e27, 0.12);
+
+  camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 100);
+  camera.position.z = 5;
+
+  buildParticleSphere();
+
+  window.addEventListener('resize', onResize);
+}
+
+/* Build the layered particle system and group it under one parent so a single
+   rotation/scale drives everything. Each layer keeps a copy of its base
+   positions so we can animate "explosions" by pushing points outward. */
+function buildParticleSphere() {
+  particleGroup = new THREE.Group();
+  const glow = makeGlowTexture();
+
+  /* ---- Layer 1: dense fine SHELL (the smooth sphere body) ---- */
+  const shell = makePointsLayer({
+    count: SHELL_COUNT,
+    builder: fibonacciSpherePoint,
+    size: 0.016,
+    opacity: 0.5,
+    brightMin: 0.25, brightMax: 0.9,   // mostly dim -> reads as a soft surface
+    texture: glow
+  });
+  particleGroup.add(shell);
+
+  /* ---- Layer 2: sparse SPARKLE dots that pop for depth ---- */
+  const sparkle = makePointsLayer({
+    count: SPARKLE_COUNT,
+    builder: () => {
+      // random point on the sphere (not evenly spaced -> looks scattered)
+      const u = Math.random(), v = Math.random();
+      const theta = 2 * Math.PI * u, phi = Math.acos(2 * v - 1);
+      const r = SPHERE_RADIUS * (0.98 + Math.random() * 0.06); // tiny radius jitter
+      return [
+        r * Math.sin(phi) * Math.cos(theta),
+        r * Math.cos(phi),
+        r * Math.sin(phi) * Math.sin(theta)
+      ];
+    },
+    size: 0.055,
+    opacity: 0.95,
+    brightMin: 0.8, brightMax: 1.6,    // bright, blown-out highlights
+    texture: glow
+  });
+  particleGroup.add(sparkle);
+
+  /* ---- Layer 3: tilted Saturn RING (a flat disc of particles) ---- */
+  ringPoints = makePointsLayer({
+    count: RING_COUNT,
+    builder: () => {
+      const a = Math.random() * Math.PI * 2;
+      const rr = SPHERE_RADIUS * (1.45 + Math.random() * 0.85); // inner..outer radius
+      const thickness = (Math.random() - 0.5) * 0.07;           // slight vertical spread
+      return [Math.cos(a) * rr, thickness, Math.sin(a) * rr];
+    },
+    size: 0.03,
+    opacity: 0.7,
+    brightMin: 0.4, brightMax: 1.3,
+    texture: glow
+  });
+  ringPoints.rotation.set(1.15, 0, 0.35); // tilt the ring like Saturn
+  particleGroup.add(ringPoints);
+
+  scene.add(particleGroup);
+}
+
+/* Fibonacci-sphere point: even distribution across the surface */
+function fibonacciSpherePoint(i, n) {
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  const y = 1 - (i / (n - 1)) * 2;
+  const r = Math.sqrt(1 - y * y);
+  const theta = golden * i;
+  return [Math.cos(theta) * r * SPHERE_RADIUS, y * SPHERE_RADIUS, Math.sin(theta) * r * SPHERE_RADIUS];
+}
+
+/* Create one Points cloud. `builder(i, count)` returns an [x,y,z]. We also bake
+   a per-particle grayscale brightness into a vertex-color attribute so the hue
+   (material.color) can change per gesture while keeping the depth variation. */
+function makePointsLayer({ count, builder, size, opacity, brightMin, brightMax, texture }) {
+  const geo = new THREE.BufferGeometry();
+  const positions = new Float32Array(count * 3);
+  const base      = new Float32Array(count * 3);
+  const colors    = new Float32Array(count * 3);
+
+  for (let i = 0; i < count; i++) {
+    const p = builder(i, count);
+    const idx = i * 3;
+    positions[idx]   = base[idx]   = p[0];
+    positions[idx+1] = base[idx+1] = p[1];
+    positions[idx+2] = base[idx+2] = p[2];
+
+    // grayscale brightness -> multiplied by material hue at draw time
+    const b = brightMin + Math.random() * (brightMax - brightMin);
+    colors[idx] = colors[idx+1] = colors[idx+2] = b;
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('color',    new THREE.BufferAttribute(colors, 3));
+
+  const mat = new THREE.PointsMaterial({
+    size, map: texture,
+    color: BASE_COLOR,
+    vertexColors: true,            // final = hue * per-particle brightness
+    transparent: true,
+    opacity,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    sizeAttenuation: true
+  });
+
+  const pts = new THREE.Points(geo, mat);
+  // remember base size/opacity so the blast can pulse them and restore them
+  layers.push({ geo, base, mat, baseSize: size, baseOpacity: opacity });
+  return pts;
+}
+
+/* A radial-gradient sprite gives each particle a soft glow instead of a hard square */
+function makeGlowTexture() {
+  const size = 64;
+  const c = document.createElement('canvas');
+  c.width = c.height = size;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+  grad.addColorStop(0.0, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.25, 'rgba(255,255,255,0.85)');
+  grad.addColorStop(0.6,  'rgba(255,255,255,0.25)');
+  grad.addColorStop(1.0,  'rgba(255,255,255,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, size, size);
+  const tex = new THREE.Texture(c);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function onResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+}
+
+/* Main render loop — runs at the display refresh (typically 60 FPS) */
+function animate() {
+  requestAnimationFrame(animate);
+
+  /* Delta time keeps the blast animation speed consistent across framerates */
+  const now = performance.now();
+  const dt = Math.min((now - lastFrameT) / 1000, 0.05);
+  lastFrameT = now;
+
+  /* Smoothly approach rotation / scale / colour (lerp) for buttery transitions */
+  state.rotX  += (state.targetRotX  - state.rotX)  * LERP;
+  state.rotY  += (state.targetRotY  - state.rotY)  * LERP;
+  state.scale += (state.targetScale - state.scale) * LERP;
+  state.color.lerp(state.targetColor, LERP);
+
+  /* ---- BLAST animation ----
+     A fast outward expansion (red & glowing), then a smooth eased "reborn"
+     back to the sphere. While idle, the explode value just relaxes to its
+     target (used by Thumbs-Up burst). `heat` (0..1) drives colour + glow. */
+  let heat = 0;
+  if (blastT >= 0) {
+    blastT += dt;
+    if (blastT >= BLAST_DUR) {
+      blastT = -1;                 // finished -> back to normal
+      state.explode = 0;
+    } else if (blastT < BLAST_RISE) {
+      state.explode = (blastT / BLAST_RISE) * BLAST_MAX;          // explosive rise
+    } else {
+      const k = (blastT - BLAST_RISE) / (BLAST_DUR - BLAST_RISE); // 0..1
+      state.explode = BLAST_MAX * (1 - easeOutCubic(k));          // smooth reborn
+    }
+    state.targetExplode = 0;
+    heat = THREE.MathUtils.clamp(state.explode / (BLAST_MAX * 0.55), 0, 1);
+  } else {
+    state.explode += (state.targetExplode - state.explode) * 0.08;
+  }
+
+  /* Apply rotation + scale to the whole group */
+  particleGroup.rotation.x = state.rotX;
+  particleGroup.rotation.y = state.rotY;
+  particleGroup.scale.setScalar(state.scale);
+
+  /* Idle drift + ring orbit so it always feels alive */
+  particleGroup.rotation.y += 0.0015;
+  ringPoints.rotation.y += 0.004;
+
+  /* Effective colour = gesture hue, pushed toward red-hot while blasting */
+  effColor.copy(state.color);
+  if (heat > 0) effColor.lerp(RED_HOT, heat);
+
+  /* Apply colour + glow pulse (bigger, brighter particles while hot) to layers */
+  const sizeBoost = 1 + heat * 2.4;
+  const opaBoost  = 1 + heat * 0.7;
+  for (const l of layers) {
+    l.mat.color.copy(effColor);
+    l.mat.size    = l.baseSize * sizeBoost;
+    l.mat.opacity = Math.min(1, l.baseOpacity * opaBoost);
+  }
+
+  /* Explosion: push every point outward from center (only while active) */
+  if (state.explode > 0.001) {
+    const factor = 1 + state.explode * 1.4;
+    for (const l of layers) {
+      const pos = l.geo.attributes.position.array;
+      const base = l.base;
+      for (let i = 0; i < pos.length; i++) pos[i] = base[i] * factor;
+      l.geo.attributes.position.needsUpdate = true;
+    }
+  }
+
+  renderer.render(scene, camera);
+}
+
+/* =====================================================================
+   2) MEDIAPIPE HANDS — tracking + gesture recognition
+   ===================================================================== */
+let hands;
+let rafCamId = null;   // id for the manual frame-pump loop
+
+/* Landmark indices (MediaPipe hand model):
+   0 wrist | 4 thumb tip | 8 index tip | 12 middle tip | 16 ring tip | 20 pinky tip
+   PIP joints: 6 index, 10 middle, 14 ring, 18 pinky | 2 thumb MCP, 3 thumb IP    */
+function dist(a, b) {
+  const dx = a.x - b.x, dy = a.y - b.y, dz = (a.z||0) - (b.z||0);
+  return Math.sqrt(dx*dx + dy*dy + dz*dz);
+}
+
+/* A finger is "extended" if its tip is farther from the wrist than its PIP joint.
+   For the thumb we compare horizontal distance from the hand center instead. */
+function getFingerStates(lm) {
+  const wrist = lm[0];
+  const isExt = (tip, pip) => dist(lm[tip], wrist) > dist(lm[pip], wrist) * 1.05;
+
+  const index  = isExt(8, 6);
+  const middle = isExt(12, 10);
+  const ring   = isExt(16, 14);
+  const pinky  = isExt(20, 18);
+
+  /* Thumb: extended if the tip is far from the index-finger MCP (sticking out) */
+  const thumb = dist(lm[4], lm[5]) > dist(lm[3], lm[5]) * 1.15;
+
+  return { thumb, index, middle, ring, pinky };
+}
+
+/* Classify the gesture from which fingers are up */
+function classifyGesture(lm) {
+  const f = getFingerStates(lm);
+  const up = [f.thumb, f.index, f.middle, f.ring, f.pinky];
+  const count = up.filter(Boolean).length;
+
+  // Open hand: all five extended
+  if (f.thumb && f.index && f.middle && f.ring && f.pinky) return 'Open Hand';
+  // Peace / Victory: index + middle up, ring + pinky down
+  if (f.index && f.middle && !f.ring && !f.pinky) {
+    // spread tips apart => "Victory", close together => "Peace" (same shape, we label by spread)
+    const spread = dist(lm[8], lm[12]);
+    return spread > 0.08 ? 'Victory' : 'Peace';
+  }
+  // Thumbs up: only thumb extended
+  if (f.thumb && !f.index && !f.middle && !f.ring && !f.pinky) return 'Thumbs Up';
+  // Pointing: only index
+  if (!f.thumb && f.index && !f.middle && !f.ring && !f.pinky) return 'Pointing';
+  // Fist: nothing extended
+  if (count === 0) return 'Fist';
+
+  return 'Open Hand'; // fallback for ambiguous open shapes
+}
+
+/* Palm center = average of wrist + finger MCP joints (5,9,13,17) */
+function palmCenter(lm) {
+  const ids = [0, 5, 9, 13, 17];
+  let x = 0, y = 0;
+  ids.forEach(i => { x += lm[i].x; y += lm[i].y; });
+  return { x: x / ids.length, y: y / ids.length };
+}
+
+/* "Hand openness" — average tip distance from palm center, normalized by hand size.
+   Drives the sphere scale. */
+function handOpenness(lm) {
+  const c = palmCenter(lm);
+  const tips = [4, 8, 12, 16, 20];
+  let sum = 0;
+  tips.forEach(i => { sum += dist(lm[i], c); });
+  const avgTip = sum / tips.length;
+  const handSize = dist(lm[0], lm[9]) || 0.0001; // wrist->middle MCP as scale ref
+  return avgTip / handSize; // ~0.6 (fist) .. ~1.8 (open)
+}
+
+/* Called by MediaPipe on every processed frame */
+let lastGesture = 'None';
+
+function onResults(results) {
+  /* ---- draw landmark preview on the corner overlay ---- */
+  overlayCtx.clearRect(0, 0, overlay.width, overlay.height);
+
+  const allHands = results.multiHandLandmarks || [];
+
+  /* Two hands: normal two-hand control (which also feeds clap detection) */
+  if (allHands.length >= 2) {
+    setStatus('tracking-on', '2 hands tracked');
+    allHands.forEach(drawLandmarks);
+    twoHandControl(allHands[0], allHands[1]);
+    return;
+  }
+
+  if (allHands.length === 1) {
+    setStatus('tracking-on', '1 hand tracked');
+    drawLandmarks(allHands[0]);
+    oneHandControl(allHands[0]);
+  } else {
+    setStatus('tracking-off', 'No hand detected');
+    setGesture('None');
+    state.targetExplode = 0;
+  }
+  bothFistPrev = false;   // need both hands present to arm a blast
+}
+
+/* ---- ONE HAND: palm -> rotate, finger spread -> scale, gesture -> color ---- */
+function oneHandControl(lm) {
+  const c = palmCenter(lm);
+  state.targetRotY = (c.x - 0.5) * Math.PI * 1.4 * -1; // left/right
+  state.targetRotX = (c.y - 0.5) * Math.PI * 1.0;      // up/down
+
+  const open = handOpenness(lm);
+  let s = THREE.MathUtils.mapLinear(open, 0.7, 1.7, 0.55, 2.2);
+  state.targetScale = THREE.MathUtils.clamp(s, 0.4, 2.6);
+
+  const g = classifyGesture(lm);
+  setGesture(g);
+  state.targetColor.set(GESTURE_COLORS[g] ?? BASE_COLOR);
+
+  if (g === 'Fist') {
+    state.targetScale = Math.min(state.targetScale, 0.5);
+    state.targetExplode = 0;
+  } else if (g === 'Thumbs Up') {
+    state.targetExplode = 1;   // particle burst
+  } else {
+    state.targetExplode = 0;
+  }
+  lastGesture = g;
+}
+
+/* ---- TWO HANDS: hands apart -> scale, midpoint -> rotate,
+        BOTH FISTS -> blast (explode red & glowing) then reborn ---- */
+let bothFistPrev = false;   // edge-trigger so holding fists fires the blast once
+
+function twoHandControl(lmA, lmB) {
+  const a = palmCenter(lmA);
+  const b = palmCenter(lmB);
+
+  const gA = classifyGesture(lmA);
+  const gB = classifyGesture(lmB);
+  const bothFist = (gA === 'Fist' && gB === 'Fist');
+
+  /* Rising edge of "both fists" -> fire the blast once */
+  if (bothFist && !bothFistPrev) triggerBlast();
+  bothFistPrev = bothFist;
+
+  if (bothFist) {
+    // Let the blast own the visuals; just label it and bail out
+    setGesture('💥 BLAST!', 'Fist');
+    state.targetColor.set(GESTURE_COLORS['Fist']);
+    return;
+  }
+
+  /* Midpoint drives rotation (same mapping as one hand) */
+  const mx = (a.x + b.x) / 2;
+  const my = (a.y + b.y) / 2;
+  state.targetRotY = (mx - 0.5) * Math.PI * 1.4 * -1;
+  state.targetRotX = (my - 0.5) * Math.PI * 1.0;
+
+  /* Separation between palms drives scale: together = small, apart = big */
+  const sep = Math.hypot(a.x - b.x, a.y - b.y); // ~0.1 close .. ~0.7 wide
+  let s = THREE.MathUtils.mapLinear(sep, 0.12, 0.62, 0.5, 2.6);
+  state.targetScale = THREE.MathUtils.clamp(s, 0.4, 2.8);
+
+  setGesture(`${gA} + ${gB}`, gA);          // colour-key on the first hand
+  state.targetColor.set(GESTURE_COLORS[gA] ?? BASE_COLOR);
+
+  if (gA === 'Thumbs Up' || gB === 'Thumbs Up') {
+    state.targetExplode = 1;                 // burst if either thumbs-up
+  } else {
+    state.targetExplode = 0;
+  }
+}
+
+/* Draw the 21 landmarks + bone connections onto the preview canvas */
+const HAND_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],          // thumb
+  [0,5],[5,6],[6,7],[7,8],          // index
+  [5,9],[9,10],[10,11],[11,12],     // middle
+  [9,13],[13,14],[14,15],[15,16],   // ring
+  [13,17],[17,18],[18,19],[19,20],  // pinky
+  [0,17]                            // palm base
+];
+function drawLandmarks(lm) {
+  const w = overlay.width, h = overlay.height;
+  overlayCtx.strokeStyle = 'rgba(99,102,241,0.8)';
+  overlayCtx.lineWidth = 2;
+  HAND_CONNECTIONS.forEach(([a, b]) => {
+    overlayCtx.beginPath();
+    overlayCtx.moveTo(lm[a].x * w, lm[a].y * h);
+    overlayCtx.lineTo(lm[b].x * w, lm[b].y * h);
+    overlayCtx.stroke();
+  });
+  overlayCtx.fillStyle = '#22d3ee';
+  lm.forEach(p => {
+    overlayCtx.beginPath();
+    overlayCtx.arc(p.x * w, p.y * h, 2.5, 0, Math.PI * 2);
+    overlayCtx.fill();
+  });
+}
+
+/* =====================================================================
+   3) HUD helpers
+   ===================================================================== */
+function setStatus(mode, text) {
+  statusEl.classList.remove('tracking', 'loading');
+  if (mode === 'tracking-on')  statusEl.classList.add('tracking');
+  else if (mode === 'loading') statusEl.classList.add('loading');
+  statusLabel.textContent = text;
+}
+/* `colorKey` lets a combined label (e.g. "Peace + Fist") still pick a single
+   gesture colour. Falls back to the label itself for single-hand calls. */
+function setGesture(name, colorKey) {
+  const label = name === 'None' ? '—' : name;
+  if (gestureName.textContent !== label) {
+    gestureName.textContent = label;
+    const key = colorKey ?? name;
+    const col = '#' + (GESTURE_COLORS[key] ?? BASE_COLOR).toString(16).padStart(6, '0');
+    gestureName.style.color = col;
+    gestureName.style.textShadow = `0 0 24px ${col}cc`;
+  }
+}
+
+/* =====================================================================
+   4) Bootstrap — start everything, with camera error handling
+   ===================================================================== */
+async function start() {
+  try {
+    setStatus('loading', 'Loading models…');
+    initThree();
+    animate();
+
+    /* Configure MediaPipe Hands */
+    hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/${file}`
+    });
+    hands.setOptions({
+      maxNumHands: 2,             // track up to two hands
+      modelComplexity: 0,         // lighter model => better FPS on mobile
+      minDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.6
+    });
+    hands.onResults(onResults);
+
+    /* ---- Start the webcam ourselves (instead of MediaPipe's Camera helper) ----
+       This lets OUR error overlay handle problems gracefully. The most common
+       failure is a non-secure context: browsers only expose getUserMedia over
+       https:// or http://localhost, so in a file:// page or an embedded preview
+       navigator.mediaDevices is undefined. */
+    setStatus('loading', 'Requesting camera…');
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const e = new Error('insecure-context');
+      e.name = 'InsecureContextError';
+      throw e;
+    }
+
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: 640, height: 480 },
+      audio: false
+    });
+    videoEl.srcObject = stream;
+    await videoEl.play();
+
+    splashEl.style.display = 'none';
+    setStatus('tracking-off', 'No hand detected');
+
+    /* Frame pump: feed each video frame to MediaPipe. We avoid overlapping
+       sends (await before scheduling the next) to keep things at a steady 60. */
+    let sending = false;
+    const pump = async () => {
+      if (!sending && videoEl.readyState >= 2) {
+        sending = true;
+        try { await hands.send({ image: videoEl }); }
+        catch (e) { /* swallow transient frame errors */ }
+        sending = false;
+      }
+      rafCamId = requestAnimationFrame(pump);
+    };
+    pump();
+  } catch (err) {
+    console.error('Startup error:', err);
+    showError(err);
+  }
+}
+
+function showError(err) {
+  splashEl.style.display = 'none';
+  errorEl.style.display = 'flex';
+  if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+    errorMsg.textContent = 'Camera permission was denied. Please allow camera access in your browser and reload.';
+  } else if (err && err.name === 'NotFoundError') {
+    errorMsg.textContent = 'No camera was found on this device.';
+  } else if ((err && err.name === 'InsecureContextError') || location.protocol === 'file:') {
+    errorMsg.innerHTML = 'Webcams only work over <b>https</b> or <b>http://localhost</b> — not in a preview panel or a file:// page.<br><br>Run in a terminal:<br><code>python3 -m http.server 8000</code><br>then open <b>http://localhost:8000</b> in Chrome.';
+  } else {
+    errorMsg.textContent = 'We couldn\'t start hand tracking. Check your camera and network connection, then retry.';
+  }
+}
+
+retryBtn.addEventListener('click', () => {
+  errorEl.style.display = 'none';
+  splashEl.style.display = 'flex';
+  if (rafCamId) cancelAnimationFrame(rafCamId); // stop any old frame pump
+  start();
+});
+
+/* Kick off once the page (and CDN scripts) are ready */
+window.addEventListener('load', start);
+</script>
+</body>
+</html>
